@@ -626,3 +626,45 @@ func Test_allowOriginFunc(t *testing.T) {
 		}
 	}
 }
+
+func TestCORS_NoDuplicateHeadersInProxyChain(t *testing.T) {
+	// Simulates a chained proxy setup where the backend response already carries CORS headers.
+	// The CORS middleware must not duplicate Access-Control-Allow-Origin or Vary when those
+	// headers are already present in the response (e.g. copied from the upstream by a proxy).
+	e := echo.New()
+
+	// Backend handler that mimics a proxied service setting its own CORS headers.
+	backend := func(c *echo.Context) error {
+		c.Response().Header().Add(echo.HeaderAccessControlAllowOrigin, "http://example.com")
+		c.Response().Header().Add(echo.HeaderVary, echo.HeaderOrigin)
+		return c.String(http.StatusOK, "OK")
+	}
+
+	cors, err := CORSConfig{AllowOrigins: []string{"http://example.com"}}.ToMiddleware()
+	assert.NoError(t, err)
+
+	h := cors(backend)
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set(echo.HeaderOrigin, "http://example.com")
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	err = h(c)
+	assert.NoError(t, err)
+
+	// Access-Control-Allow-Origin must appear exactly once.
+	assert.Equal(t, []string{"http://example.com"}, rec.Header().Values(echo.HeaderAccessControlAllowOrigin))
+
+	// Vary: Origin must appear exactly once.
+	varyValues := rec.Header().Values(echo.HeaderVary)
+	originCount := 0
+	for _, v := range varyValues {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), echo.HeaderOrigin) {
+				originCount++
+			}
+		}
+	}
+	assert.Equal(t, 1, originCount, "Vary: Origin should appear exactly once, got: %v", varyValues)
+}

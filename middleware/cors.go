@@ -193,8 +193,6 @@ func (config CORSConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 			res := c.Response()
 			origin := req.Header.Get(echo.HeaderOrigin)
 
-			res.Header().Add(echo.HeaderVary, echo.HeaderOrigin)
-
 			// Preflight request is an OPTIONS request, using three HTTP request headers: Access-Control-Request-Method,
 			// Access-Control-Request-Headers, and the Origin header. See: https://developer.mozilla.org/en-US/docs/Glossary/Preflight_request
 			// For simplicity we just consider method type and later `Origin` header.
@@ -216,6 +214,9 @@ func (config CORSConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 
 			// No Origin provided. This is (probably) not request from actual browser - proceed executing middleware chain
 			if origin == "" {
+				// Always add Vary: Origin so that caches know the response may differ by origin.
+				// Using addVaryHeader prevents duplication if this middleware runs multiple times.
+				addVaryHeader(res.Header(), echo.HeaderOrigin)
 				if preflight { // req.Method=OPTIONS
 					return c.NoContent(http.StatusNoContent)
 				}
@@ -227,7 +228,9 @@ func (config CORSConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 				return err
 			}
 			if !allowed {
-				// Origin existed and was NOT allowed
+				// Origin existed and was NOT allowed.
+				// Always add Vary: Origin so that caches know the response may differ by origin.
+				addVaryHeader(res.Header(), echo.HeaderOrigin)
 				if preflight {
 					// From: https://github.com/labstack/echo/issues/2767
 					// If the request's origin isn't allowed by the CORS configuration,
@@ -244,25 +247,38 @@ func (config CORSConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 
 			// Origin existed and was allowed
 
-			res.Header().Set(echo.HeaderAccessControlAllowOrigin, allowedOrigin)
-			if config.AllowCredentials {
-				res.Header().Set(echo.HeaderAccessControlAllowCredentials, "true")
-			}
-
-			// Simple request will be let though
+			// Simple request will be let through.
+			//
+			// CORS response headers (including Vary: Origin) are set after calling next(c) to
+			// avoid duplication in chained proxy setups where the proxied backend may already
+			// have set the same headers. addVaryHeader deduplicates the Vary value, and Set
+			// (not Add) guarantees exactly one value for each Access-Control-* header regardless
+			// of what the backend returned.
 			if !preflight {
+				err := next(c)
+				addVaryHeader(res.Header(), echo.HeaderOrigin)
+				res.Header().Set(echo.HeaderAccessControlAllowOrigin, allowedOrigin)
+				if config.AllowCredentials {
+					res.Header().Set(echo.HeaderAccessControlAllowCredentials, "true")
+				}
 				if exposeHeaders != "" {
 					res.Header().Set(echo.HeaderAccessControlExposeHeaders, exposeHeaders)
 				}
-				return next(c)
+				return err
 			}
+
 			// Below code is for Preflight (OPTIONS) request
 			//
 			// Preflight will end with c.NoContent(http.StatusNoContent) as we do not know if
 			// at the end of handler chain is actual OPTIONS route or 404/405 route which
 			// response code will confuse browsers
-			res.Header().Add(echo.HeaderVary, echo.HeaderAccessControlRequestMethod)
-			res.Header().Add(echo.HeaderVary, echo.HeaderAccessControlRequestHeaders)
+			addVaryHeader(res.Header(), echo.HeaderOrigin)
+			res.Header().Set(echo.HeaderAccessControlAllowOrigin, allowedOrigin)
+			if config.AllowCredentials {
+				res.Header().Set(echo.HeaderAccessControlAllowCredentials, "true")
+			}
+			addVaryHeader(res.Header(), echo.HeaderAccessControlRequestMethod)
+			addVaryHeader(res.Header(), echo.HeaderAccessControlRequestHeaders)
 
 			if !hasCustomAllowMethods && routerAllowMethods != "" {
 				res.Header().Set(echo.HeaderAccessControlAllowMethods, routerAllowMethods)
@@ -297,4 +313,19 @@ func (config CORSConfig) defaultAllowOriginFunc(c *echo.Context, origin string) 
 		}
 	}
 	return "", false, nil
+}
+
+// addVaryHeader appends value to the Vary response header only if it is not already present.
+// This prevents duplicate Vary entries when the middleware runs multiple times (e.g. in chained
+// proxy setups where each layer independently handles CORS).
+func addVaryHeader(h http.Header, value string) {
+	existing := h.Values(http.CanonicalHeaderKey("Vary"))
+	for _, v := range existing {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
 }
